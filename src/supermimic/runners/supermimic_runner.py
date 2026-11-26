@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -52,6 +53,7 @@ class SuperMimicRunnerCfg:
   wandb_project: str = "supermimic"
   run_name: str | None = None
   wandb_run_path: str | None = None
+  log_backend: Literal["wandb", "tensorboard"] = "wandb"
   headless: bool = True
   buffer_size: int = 1000
   representation: str = "gencoord"  # "gencoord" or "maxcoord"
@@ -238,6 +240,9 @@ class SuperMimicRunner:
     registry_name: str | None = None,
     device: str = "cuda:0",
   ):
+    if cfg.log_backend == "tensorboard" and cfg.wandb_run_path is not None:
+      raise ValueError("TensorBoard mode does not use --runner.wandb-run-path.")
+
     self.env = env
     self.cfg = cfg
     self.task_id = task_id
@@ -392,17 +397,16 @@ class SuperMimicRunner:
     print(f"[INFO] Logging to {log_dir}")
     return log_dir
 
-  def _init_wandb(self, log_dir: Path) -> None:
+  def _init_wandb(self, run_name: str) -> str:
     """Initialize the W&B run and link the registry artifacts."""
     wandb_config = {
       "env_cfg": asdict(self.env.cfg),
       "runner_cfg": asdict(self.cfg),
     }
 
-    default_name = f"{self.task_id}-{log_dir.name}"
-    wandb.init(
+    run = wandb.init(
       project=self.cfg.wandb_project,
-      name=self.cfg.run_name or default_name,
+      name=run_name,
       config=wandb_config,
     )
 
@@ -414,14 +418,13 @@ class SuperMimicRunner:
           name = name + ":latest"
         print(f"[INFO] Linking registry artifact: {name}")
         artifact = api.artifact(name)
-        wandb.run.use_artifact(artifact)
+        run.use_artifact(artifact)
+    return run.name or run_name
 
-  def _cleanup(self) -> None:
-    """Close environment and finish W&B run."""
+  def _close_env(self) -> None:
     env_close_fn = getattr(self.env, "close", None)
     if env_close_fn:
       env_close_fn()
-    wandb.finish()
 
   def _init_policy(self) -> None:
     actor = build_actor(self.cfg, self._wm, self.device)
@@ -573,8 +576,27 @@ class SuperMimicRunner:
 
   def run(self) -> None:
     log_dir = self._create_log_dir()
-    self._init_wandb(log_dir)
+    run_name = self.cfg.run_name or f"{self.task_id}-{log_dir.name}"
+    with ExitStack() as resources:
+      use_wandb = self.cfg.log_backend == "wandb"
+      if use_wandb:
+        resources.callback(wandb.finish)
+      resources.callback(self._close_env)
+      uploader = None
+      if use_wandb:
+        run_name = self._init_wandb(run_name)
+        uploader = resources.enter_context(ThreadPoolExecutor(max_workers=1))
+      else:
+        from torch.utils.tensorboard import SummaryWriter
 
+        self.logger.tensorboard_writer = resources.enter_context(
+          SummaryWriter(log_dir=str(log_dir), flush_secs=10)
+        )
+      self._run_training(log_dir, run_name, uploader)
+
+  def _run_training(
+    self, log_dir: Path, run_name: str, uploader: ThreadPoolExecutor | None
+  ) -> None:
     self.env.reset()
     self._seed_sim_history()
 
@@ -594,7 +616,6 @@ class SuperMimicRunner:
     policy_learn_time = 0.0
     loss_dict: dict[str, torch.Tensor] = {}
     log_count = 0
-    uploader = ThreadPoolExecutor(max_workers=1)
     upload: Future | None = None
 
     for step in range(self.cfg.max_iterations):
@@ -648,7 +669,6 @@ class SuperMimicRunner:
         num_collected_steps = 0
 
       if step % self.cfg.save_interval == 0:
-        assert wandb.run is not None  # _init_wandb ran before the loop
         # The previous version must be logged before its files are overwritten.
         if upload is not None:
           upload.result()
@@ -671,10 +691,8 @@ class SuperMimicRunner:
             actor=self.policy_learner.actor,
             env=self.env.unwrapped,
             path=str(log_dir),
-            run_name=wandb.run.name,
+            run_name=run_name,
             term_widths=self._representation.proprio_term_widths(self._num_actions),
           )
-        upload = uploader.submit(log_model_artifact, checkpoint_files)
-
-    uploader.shutdown()
-    self._cleanup()
+        if uploader is not None:
+          upload = uploader.submit(log_model_artifact, checkpoint_files)

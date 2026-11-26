@@ -68,6 +68,10 @@ def main() -> None:
       args.env.commands["motion"].motion_file = os.path.expanduser(args.motion_file)
     args.registry_name = None  # avoid linking a stale registry artifact for lineage
     print(f"[INFO] Using local motion file: {args.motion_file}")
+  elif args.runner.log_backend == "tensorboard":
+    args.registry_name = None
+    if not args.env.commands["motion"].motion_file:
+      raise ValueError("Pass a local motion file with --motion-file for TensorBoard.")
   else:
     motion_file = download_registry_motions(args.registry_name)
     if motion_file is not None:

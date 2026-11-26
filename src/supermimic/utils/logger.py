@@ -3,14 +3,17 @@ from __future__ import annotations
 import statistics
 import time
 from collections import deque
+from typing import TYPE_CHECKING
 
 import torch
 import wandb
 
+if TYPE_CHECKING:
+  from torch.utils.tensorboard import SummaryWriter
+
 
 class Logger:
-  """Episode statistics of the real env, logged as one W&B row and one console
-  block per log call."""
+  """Log real environment episode statistics and training metrics."""
 
   def __init__(
     self,
@@ -23,6 +26,7 @@ class Logger:
     self.num_envs = num_envs
     self.max_episode_length = max_episode_length
     self.device = device
+    self.tensorboard_writer: SummaryWriter | None = None
 
     self.tot_timesteps = 0
     self.tot_time = 0.0
@@ -177,7 +181,11 @@ class Logger:
       row["Train/mean_reward"] = statistics.mean(self.rewbuffer)
       row["Train/mean_episode_length"] = statistics.mean(self.lenbuffer)
     row |= {k if "/" in k else f"Episode/{k}": v for k, v in extras.items()}
-    wandb.log(row, step=it)
+    if self.tensorboard_writer is None:
+      wandb.log(row, step=it)
+    else:
+      for name, value in row.items():
+        self.tensorboard_writer.add_scalar(name, value, global_step=it)
     print(
       self._build_console_log(
         it,
