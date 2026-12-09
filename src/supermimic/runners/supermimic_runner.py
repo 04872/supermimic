@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
@@ -589,6 +590,10 @@ class SuperMimicRunner:
       else:
         from torch.utils.tensorboard import SummaryWriter
 
+        (log_dir / "runner_config.json").write_text(
+          json.dumps({"runner_cfg": asdict(self.cfg)}, indent=2) + "\n",
+          encoding="utf-8",
+        )
         self.logger.tensorboard_writer = resources.enter_context(
           SummaryWriter(log_dir=str(log_dir), flush_secs=10)
         )
